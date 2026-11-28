@@ -1,0 +1,16 @@
+services:
+  locator:
+    build: .
+    image: mac-locator:latest
+    ports:
+      - "8000:8000"
+    environment:
+      # 表有效期（秒）：采集时刻距今超过该值的表不参与定位
+      TABLE_TTL_SECONDS: "900"
+      DB_PATH: /data/locator.db
+    volumes:
+      - locator-data:/data
+    restart: unless-stopped
+
+volumes:
+  locator-data:
