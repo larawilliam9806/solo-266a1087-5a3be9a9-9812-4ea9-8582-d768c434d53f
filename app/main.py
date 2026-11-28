@@ -2,16 +2,22 @@
 
 轮询器按轮次上报每台交换机的完整 MAC 表；网管按 VLAN+MAC 查询设备
 当前接在哪个交换机端口。互联口不算接入口。
+
+上报落库由单线程换表队列串行处理（见 app.queue）：补报的多轮整表先
+按交换机排队，轮到该机时只写队列里轮次最高的一份，减少"刚写完就被
+覆盖"的无效换表；定位请求不经过队列，不受排队影响。
 """
 
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query
 
 from .db import Database, MacRecord
 from .models import InterconnectIn, MacTableIn, normalize_mac
+from .queue import QueueClosedError, TableQueueManager
 
 DEFAULT_TTL_SECONDS = 900.0
 
@@ -25,7 +31,18 @@ def create_app(db_path: str | None = None, ttl: float | None = None) -> FastAPI:
     )
     db = Database(db_path)
 
-    app = FastAPI(title="设备接入口定位服务", version="1.0.0")
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        # 已生效轮次从 SQLite 恢复，保证重启后旧轮次上报仍判 stale
+        manager = TableQueueManager(db, db.effective_rounds())
+        app.state.queue = manager
+        try:
+            yield
+        finally:
+            manager.close()
+            db.close()
+
+    app = FastAPI(title="设备接入口定位服务", version="1.1.0", lifespan=lifespan)
     app.state.db = db
     app.state.ttl = ttl
 
@@ -33,16 +50,22 @@ def create_app(db_path: str | None = None, ttl: float | None = None) -> FastAPI:
     def health() -> dict:
         return {"status": "ok"}
 
-    # ---------------- 轮询器：整表上报 ----------------
+    # ---------------- 轮询器：整表上报（排队串行换表） ----------------
     @app.put("/switches/{switch_id}/mac-table")
     def put_mac_table(switch_id: str, body: MacTableIn) -> dict:
         switch_id = switch_id.strip()
         if not switch_id:
             raise HTTPException(422, "switch_id 不能为空")
         entries = [MacRecord(e.vlan, e.mac, e.port) for e in body.entries]
-        replaced, current_round = db.replace_table(
-            switch_id, body.round, body.collected_epoch(), entries
-        )
+        try:
+            replaced, current_round = app.state.queue.submit(
+                switch_id, body.round, body.collected_epoch(), entries
+            )
+        except QueueClosedError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except Exception as exc:
+            # 本次写表失败：SQLite 事务已回滚，旧表继续供定位
+            raise HTTPException(500, f"写表失败，旧表保留: {exc}") from exc
         return {
             "switch_id": switch_id,
             "replaced": replaced,
@@ -70,7 +93,7 @@ def create_app(db_path: str | None = None, ttl: float | None = None) -> FastAPI:
     def get_interconnect() -> dict:
         return db.get_interconnect()
 
-    # ---------------- 网管：按 VLAN+MAC 定位 ----------------
+    # ---------------- 网管：按 VLAN+MAC 定位（不经队列，不等待排空） ----------------
     @app.get("/locate")
     def locate(
         vlan: int = Query(ge=1, le=4094),

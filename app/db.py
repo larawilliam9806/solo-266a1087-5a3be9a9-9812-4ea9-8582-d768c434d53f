@@ -2,7 +2,9 @@
 
 设计要点：
 - 每台交换机只保留一份当前 MAC 表，更高轮次到来时在同一事务内整体换表；
-  换表失败回滚，旧表原样保留。
+  换表失败回滚，旧表原样保留，定位查询仍读到旧表。
+- 整表换表由 app.queue.TableQueueManager 单线程串行调度（每台机只写其队列
+  中轮次最高的一份），本层的轮次守卫保留为最后防线。
 - 互联口清单整批替换，替换事务内记录"被移出清单的口"及其生效时刻，
   供定位时过滤移出前采集的旧记录。
 - 所有读取都在同一把锁内完成，一次定位拿到的是同一时点已生效的
@@ -125,6 +127,14 @@ class Database:
                 self._conn.rollback()
                 raise
             return True, round_no
+
+    def effective_rounds(self) -> dict[str, int]:
+        """各交换机当前已生效轮次（队列管理器启动时据此初始化）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT switch_id, round FROM switch_tables"
+            ).fetchall()
+        return {r["switch_id"]: r["round"] for r in rows}
 
     # ------------------------------------------------------------------
     # 互联口清单整批替换；失败回滚保留旧清单
